@@ -2,8 +2,11 @@ package http
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/containerd/containerd/v2/core/diff/apply"
@@ -185,6 +188,100 @@ func TestHTTPDefaultName(t *testing.T) {
 
 	ref.Release(context.TODO())
 	ref = nil
+}
+
+func TestHTTPFilenamePathTraversal(t *testing.T) {
+	t.Parallel()
+	ctx := context.TODO()
+
+	hs, err := newHTTPSource(t)
+	require.NoError(t, err)
+
+	resp := httpserver.Response{
+		Etag:    identity.NewID(),
+		Content: []byte("content1"),
+	}
+	server := httpserver.NewTestServer(map[string]httpserver.Response{
+		"/foo": resp,
+	})
+	defer server.Close()
+
+	// The filename is controlled by the frontend. Make it climb out of the
+	// snapshot directory and point at a directory outside of it.
+	target := filepath.Join(t.TempDir(), "escaped")
+	rel := strings.TrimLeft(strings.TrimPrefix(target, filepath.VolumeName(target)), `/\`)
+	filename := strings.Repeat("../", 64) + filepath.ToSlash(rel)
+
+	id := &HTTPIdentifier{URL: server.URL + "/foo", Filename: filename}
+
+	h, err := hs.Resolve(ctx, id, nil, nil)
+	require.NoError(t, err)
+
+	_, _, _, _, err = h.CacheKey(ctx, nil, 0)
+	require.NoError(t, err)
+
+	ref, err := h.Snapshot(ctx, nil)
+	require.NoError(t, err)
+	defer func() {
+		if ref != nil {
+			ref.Release(context.WithoutCancel(ctx))
+			ref = nil
+		}
+	}()
+
+	_, err = os.Lstat(target)
+	require.ErrorIs(t, err, os.ErrNotExist, "file was written outside of the snapshot")
+
+	dt, err := readFile(ctx, ref, "escaped")
+	require.NoError(t, err)
+	require.Equal(t, []byte("content1"), dt)
+
+	ref.Release(context.TODO())
+	ref = nil
+}
+
+func TestHTTPGetFileNameSanitized(t *testing.T) {
+	t.Parallel()
+
+	withDisposition := func(v string) *http.Response {
+		return &http.Response{Header: http.Header{"Content-Disposition": []string{v}}}
+	}
+
+	type testCase struct {
+		name     string
+		url      string
+		filename string
+		resp     *http.Response
+		want     string
+	}
+
+	tests := []testCase{
+		{name: "manual_traversal", url: "http://example.com/foo", filename: "../../../etc/passwd", want: "passwd"},
+		{name: "manual_dot_dot", url: "http://example.com/foo", filename: "..", want: "download"},
+		{name: "manual_control", url: "http://example.com/foo", filename: "a\nb", want: "download"},
+		{name: "url_dot_dot", url: "http://example.com/foo/%2e%2e", want: "download"},
+		{name: "disposition_traversal", url: "http://example.com/foo", resp: withDisposition(`attachment; filename="../../etc/passwd"`), want: "passwd"},
+		{name: "disposition_dot_dot", url: "http://example.com/foo", resp: withDisposition(`attachment; filename=".."`), want: "download"},
+		{name: "default", url: "http://example.com/", want: "download"},
+	}
+	if runtime.GOOS == "windows" {
+		tests = append(tests,
+			testCase{name: "manual_windows_traversal", url: "http://example.com/foo", filename: `..\..\evil`, want: "evil"},
+			testCase{name: "url_windows_traversal", url: "http://example.com/..%5C..%5Cevil", want: "evil"},
+		)
+	} else {
+		tests = append(tests,
+			testCase{name: "manual_windows_traversal_literal", url: "http://example.com/foo", filename: `..\..\evil`, want: `..\..\evil`},
+			testCase{name: "url_windows_traversal_literal", url: "http://example.com/..%5C..%5Cevil", want: `..\..\evil`},
+		)
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, getFileName(tt.url, tt.filename, tt.resp))
+		})
+	}
 }
 
 func TestHTTPInvalidURL(t *testing.T) {
