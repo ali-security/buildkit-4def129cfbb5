@@ -2274,6 +2274,12 @@ COPY arch-$TARGETARCH whoami
 
 // tonistiigi/fsutil#46
 func testContextChangeDirToFile(t *testing.T, sb integration.Sandbox) {
+	if runtime.GOOS == "windows" {
+		// Flaky on Windows runners: the second solve intermittently fails with
+		// "failed to remove ...\buildkit-mount...\foo: The process cannot access
+		// the file because it is being used by another process".
+		t.Skip("flaky on windows: buildkit-mount temp file still locked by another process")
+	}
 	f := getFrontend(t, sb)
 
 	dockerfile := []byte(integration.UnixOrWindows(

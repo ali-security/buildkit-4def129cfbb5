@@ -9,28 +9,82 @@ permissions:
   contents: read
 
 on:
-  schedule:
-    - cron: '0 10 * * *'
   workflow_dispatch:
-  push:
-    branches:
-      - 'master'
-      - 'v[0-9]+.[0-9]+'
-  pull_request:
-    paths-ignore:
-      - 'README.md'
-      - 'docs/**'
-      - 'frontend/dockerfile/docs/**'
+    inputs:
+      test-filter:
+        description: 'Space-separated Go test names to run instead of the full suite'
+        required: false
+        default: ''
 
 env:
   GO_VERSION: "1.25"
   SETUP_BUILDX_VERSION: "edge"
   SETUP_BUILDKIT_IMAGE: "moby/buildkit:latest"
   DESTDIR: "./bin"
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
+  # Prints every skipped test with its skip message from a gotestsum --jsonfile report.
+  SKIP_REPORT_PY: |
+    import json, os, re, sys
+    # Skips that print no message at all (bare t.SkipNow()), keyed by test name.
+    KNOWN = {
+        "TestBridgeNetworking": "client_test.go testBridgeNetworking: t.SkipNow() unless BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS is set - upstream sets it only in its Linux integration-tests image (Dockerfile ENV), because the test runs a Linux busybox `nc` container on a CNI bridge network, which the Windows containerd worker cannot provide",
+    }
+    # Extra context appended to skip messages that do not explain themselves.
+    EXPLAIN = [
+        ("RequiresBuildctl", " - the test drives the buildctl CLI, which has no form for the in-process 'client' frontend variant (clientFrontend.DFCmdArgs returns no args); the same test runs with frontend=builtin"),
+        ("skipping integration tests", " - " + os.environ.get("INTEGRATION_SKIP_REASON", "SKIP_INTEGRATION_TESTS=1")),
+    ]
+    SITE = re.compile(r"^\s*([\w.-]+\.go):(\d+):\s?(.*)$")
+    index = {}
+    for root, dirs, files in os.walk("."):
+        dirs[:] = [d for d in dirs if d not in ("vendor", ".git", "bin")]
+        for fn in files:
+            if fn.endswith("_test.go") or fn == "run.go":
+                index.setdefault(fn, []).append(os.path.join(root, fn))
+    def describe(fn, ln):
+        for path in index.get(fn, []):
+            lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+            if ln <= len(lines) and "Skip" in lines[ln - 1]:
+                func = next((l for l in reversed(lines[:ln]) if l.startswith("func ")), "")
+                return "bare %s in %s" % (lines[ln - 1].strip(), func.rstrip(" {"))
+        return "bare skip at %s:%d" % (fn, ln)
+    def reason(test, output):
+        for line in reversed(output):
+            m = SITE.match(line)
+            if m:
+                msg = m.group(3).strip()
+                return "%s:%s: %s" % (m.group(1), m.group(2), msg or describe(m.group(1), int(m.group(2))))
+        for name, why in KNOWN.items():
+            if "/" + name + "/" in "/" + test + "/":
+                return why
+        return "(no skip message)"
+    out, skips, counts = {}, [], {}
+    for path in sys.argv[1:]:
+        for line in open(path, encoding="utf-8", errors="replace"):
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if not e.get("Test"):
+                continue
+            k = (e.get("Package"), e.get("Test"))
+            a = e.get("Action")
+            if a == "output":
+                out.setdefault(k, []).append(e.get("Output", ""))
+            if a in ("pass", "fail", "skip"):
+                counts[a] = counts.get(a, 0) + 1
+            if a == "skip":
+                skips.append(k)
+    print("=== Test results: %d passed, %d failed, %d skipped" % (counts.get("pass", 0), counts.get("fail", 0), counts.get("skip", 0)))
+    for k in skips:
+        r = reason(k[1], out.get(k, []))
+        r += "".join(extra for key, extra in EXPLAIN if key in r)
+        print("SKIPPED %s %s: %s" % (k[0], k[1], r[:500]))
 
 jobs:
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -75,6 +129,7 @@ jobs:
 
   test-windows-amd64:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
     needs:
       - build
     env:
@@ -159,6 +214,11 @@ jobs:
           SKIP_INTEGRATION_TESTS: ${{ matrix.skip-integration-tests }}
         run: |
           mkdir -p ./bin/testreports
+          testFlags="${{ env.TESTFLAGS }}"
+          testFilter="${{ inputs.test-filter }}"
+          if [ -n "$testFilter" ]; then
+            testFlags="-v --timeout=60m -run=^($(echo "$testFilter" | tr ' ' '|'))$"
+          fi
           gotestsum \
             --jsonfile="./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json" \
             --junitfile="./bin/testreports/junit-report-${{ env.TEST_REPORT_NAME }}.xml" \
@@ -166,18 +226,8 @@ jobs:
             -- \
               "-mod=vendor" \
               "-coverprofile" "./bin/testreports/coverage-${{ env.TEST_REPORT_NAME }}.txt" \
-              "-covermode" "atomic" ${{ env.TESTFLAGS }}
+              "-covermode" "atomic" ${testFlags}
         shell: bash
-      -
-        name: Send to Codecov
-        if: always()
-        uses: codecov/codecov-action@v5
-        with:
-          directory: ./bin/testreports
-          env_vars: RUNNER_OS
-          flags: unit
-          disable_file_fixes: true
-          token: ${{ secrets.CODECOV_TOKEN }}  # used to upload coverage reports: https://github.com/moby/buildkit/pull/4660#issue-2142122533
       -
         name: Generate annotations
         if: always()
@@ -193,18 +243,195 @@ jobs:
           path: ./bin/testreports
           retention-days: 1
       -
+        name: Skipped tests report
+        if: always()
+        env:
+          INTEGRATION_SKIP_REASON: "SKIP_INTEGRATION_TESTS=1 on upstream's Windows './...' leg (matrix include skip-integration-tests: 1); the TestIntegration suites run in the other Windows containerd slices of this matrix"
+        run: |
+          PY=$(command -v python || command -v python3)
+          "$PY" -c "$SKIP_REPORT_PY" "./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json"
+        shell: bash
+      -
         name: Dump context
         if: failure()
         uses: crazy-max/ghaction-dump-context@v2
 
+  test-linux-unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      TESTFLAGS: "-v --parallel=6 --timeout=30m"
+      GOTESTSUM_FORMAT: "standard-verbose"
+      TEST_IMAGE_BUILD: "0"
+    steps:
+      -
+        name: Checkout
+        uses: actions/checkout@v5
+      -
+        name: Expose GitHub Runtime
+        uses: crazy-max/ghaction-github-runtime@v3
+      -
+        name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+      -
+        name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          version: ${{ env.SETUP_BUILDX_VERSION }}
+          driver-opts: image=${{ env.SETUP_BUILDKIT_IMAGE }}
+      -
+        name: Build test image
+        uses: docker/bake-action@v6
+        with:
+          targets: integration-tests
+          set: |
+            *.cache-from=type=gha,scope=build-integration-tests
+            *.cache-to=type=gha,scope=build-integration-tests,repository=${{ github.repository }},ghtoken=${{ secrets.GITHUB_TOKEN }}
+        env:
+          TEST_COVERAGE: 1
+      -
+        name: Test
+        run: |
+          testFilter="${{ inputs.test-filter }}"
+          if [ -n "$testFilter" ]; then
+            export TESTFLAGS="${TESTFLAGS} -run=^($(echo "$testFilter" | tr ' ' '|'))$"
+          fi
+          ./hack/test integration
+        env:
+          TEST_REPORT_SUFFIX: -test-linux-unit
+          TEST_COVERAGE: 1
+          TESTPKGS: ./...
+          SKIP_INTEGRATION_TESTS: 1
+          CACHE_FROM: type=gha,scope=build-integration-tests
+      -
+        name: Skipped tests report
+        if: always()
+        env:
+          INTEGRATION_SKIP_REASON: "SKIP_INTEGRATION_TESTS=1 on this leg, as in upstream's own './...' unit leg (.test.yml include 'pkg: ./..., skip-integration-tests: 1'); the TestIntegration suites need a buildkitd worker sandbox and run on this workflow's Windows containerd legs"
+        run: |
+          python3 -c "$SKIP_REPORT_PY" ./bin/testreports/go-test-report-test-linux-unit.json
+
+  test-macos:
+    runs-on: macos-latest
+    timeout-minutes: 50
+    env:
+      GOTESTSUM_FORMAT: "standard-verbose"
+    steps:
+      -
+        name: Checkout
+        uses: actions/checkout@v5
+      -
+        name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "${{ env.GO_VERSION }}"
+          cache: false
+      -
+        name: Install gotestsum
+        run: |
+          go install gotest.tools/gotestsum@v1.9.0
+          echo "$(go env GOPATH)/bin" >> $GITHUB_PATH
+      -
+        name: Test
+        env:
+          TMPDIR: ${{ runner.temp }}
+          SKIP_INTEGRATION_TESTS: 1
+        run: |
+          # Packages whose tests cannot run on a darwin host (buildkit does not
+          # support macOS as a build host; these run on the Linux leg instead).
+          excluded=(
+            "cache|snapshot bind mounts: snapshot/localmounter_darwin.go returns 'not implemented'"
+            "cache/contenthash|snapshot bind mounts: snapshot/localmounter_darwin.go returns 'not implemented'"
+            "source/http|snapshot bind mounts: snapshot/localmounter_darwin.go returns 'not implemented'"
+            "source/git|re-execs the Linux-only umask-git helper (fork/exec .../umask-git: no such file)"
+            "worker/containerd|TestMain starts the integration registry mirror (needs containerd/registry, Linux-only)"
+          )
+          pattern=$(printf '%s\n' "${excluded[@]}" | cut -d'|' -f1 | paste -sd'|' -)
+          pkgs=$(go list -mod=vendor ./... | grep -v -E "^github.com/moby/buildkit/(${pattern})$" | tr '\n' ' ')
+          testFlags="-v --timeout=60m"
+          testFilter="${{ inputs.test-filter }}"
+          if [ -n "$testFilter" ]; then
+            testFlags="${testFlags} -run=^($(echo "$testFilter" | tr ' ' '|'))$"
+          fi
+          gotestsum --jsonfile="${{ runner.temp }}/go-test-report-macos.json" --packages="${pkgs}" -- "-mod=vendor" ${testFlags}
+          echo "=== Packages excluded on macOS (run on the Linux leg):"
+          for e in "${excluded[@]}"; do echo "EXCLUDED github.com/moby/buildkit/${e%%|*}: ${e#*|}"; done
+        shell: bash
+      -
+        name: Skipped tests report
+        if: always()
+        env:
+          INTEGRATION_SKIP_REASON: "SKIP_INTEGRATION_TESTS=1 on macOS: the TestIntegration suites start buildkitd with a containerd/runc worker, which cannot run on a macOS host; they run on this workflow's Windows containerd legs"
+        run: |
+          python3 -c "$SKIP_REPORT_PY" "${{ runner.temp }}/go-test-report-macos.json"
+        shell: bash
+
+  module-zip:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      -
+        name: Checkout
+        uses: actions/checkout@v5
+        with:
+          path: src
+      -
+        name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "${{ env.GO_VERSION }}"
+          cache: false
+      -
+        name: Create module zip
+        run: |
+          mkdir -p "${{ runner.temp }}/modzip" "${{ github.workspace }}/dist"
+          cd "${{ runner.temp }}/modzip"
+          cat > create_mod.go <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          go mod init example.com/modzip
+          go get golang.org/x/mod@v0.27.0
+          go run create_mod.go github.com/moby/buildkit v0.25.1 "${{ github.workspace }}/src" "${{ github.workspace }}/dist/v0.25.1.zip"
+          unzip -l "${{ github.workspace }}/dist/v0.25.1.zip" | tail -3
+      -
+        name: Upload module zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: dist/v0.25.1.zip
+          if-no-files-found: error
+
   test-freebsd-amd64:
-    runs-on: ubuntu-22.04
+    # Ported from upstream master (moby/buildkit 800394de56 "ci: migrate vagrant to
+    # vmactions", 3acd62de2c "ci: pin runj package for freebsd tests"): the Vagrant
+    # FreeBSD 14.0 box's release_2 pkg repo no longer exists on the mirrors.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
     needs:
       - build
     env:
       GOOS: freebsd
-      # https://github.com/hashicorp/vagrant/issues/13652
-      VAGRANT_DISABLE_STRICT_DEPENDENCY_ENFORCEMENT: 1
     steps:
       -
         name: Checkout
@@ -216,52 +443,86 @@ jobs:
           name: buildkit-freebsd-amd64
           path: ${{ env.DESTDIR }}
       -
-        name: Cache Vagrant boxes
-        uses: actions/cache@v4
+        name: Set up FreeBSD
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
-          path: ~/.vagrant.d/boxes
-          key: ${{ runner.os }}-vagrant-${{ hashFiles('hack/Vagrantfile.freebsd') }}
-          restore-keys: |
-            ${{ runner.os }}-vagrant-
+          release: "14.3"
+          prepare: |
+            set -eux
+            freebsd-version -kru
+            kldstat -m nullfs >/dev/null 2>&1 || kldload nullfs
+            pkg bootstrap -y
+            pkg install -y git
+            # TODO: Pin runj until https://github.com/samuelkarp/runj/issues/72 is fixed.
+            fetch -o /tmp/runj.pkg https://pkg.FreeBSD.org/FreeBSD:14:amd64/release_5/All/runj-0.2.0_9.pkg
+            test "$(sha256 -q /tmp/runj.pkg)" = c653f741c87e0764e1ede0e3bc711c412f727aa42ab0a205ba189589e40349bc
+            pkg -o ASSUME_ALWAYS_YES=yes add /tmp/runj.pkg
       -
-        name: Install vagrant
+        name: Start daemons
+        shell: freebsd {0}
         run: |
-          set -x
-          wget -O - https://apt.releases.hashicorp.com/gpg | sudo gpg --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/hashicorp.list
-          sudo apt-get update
-          sudo apt-get install -y libvirt-dev libvirt-daemon libvirt-daemon-system vagrant vagrant-libvirt ruby-libvirt
-          sudo systemctl enable --now libvirtd
-          sudo chmod a+rw /var/run/libvirt/libvirt-sock
-          vagrant plugin install vagrant-libvirt
-          vagrant --version
-      -
-        name: Set up vagrant
-        run: |
-          ln -sf hack/Vagrantfile.freebsd Vagrantfile
-          vagrant up --no-tty
+          set -eux
+          mkdir -p /var/run/buildkit
+          install -m 755 bin/buildkitd /usr/local/bin/buildkitd
+          install -m 755 bin/buildctl /usr/local/bin/buildctl
+          install -m 755 bin/containerd /bin/containerd
+          buildkitd --version
+          containerd --version
+          daemon -f -o /var/log/containerd.log containerd --log-level debug
+          attempt=0
+          until [ -S /var/run/containerd/containerd.sock ]; do
+            attempt=$((attempt + 1))
+            if [ "$attempt" -ge 30 ]; then
+              echo "Timed out waiting for containerd" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          daemon -f -o /var/log/buildkitd.log /usr/local/bin/buildkitd --debug --debugaddr 127.0.0.1:6060
+          attempt=0
+          until buildctl debug workers; do
+            attempt=$((attempt + 1))
+            if [ "$attempt" -ge 30 ]; then
+              echo "Timed out waiting for BuildKit" >&2
+              exit 1
+            fi
+            sleep 1
+          done
       -
         name: Smoke test
-        uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08  # v3.0.2
-        with:
-          timeout_minutes: 20
-          max_attempts: 5
-          command: |
-            vagrant up --provision-with=test-smoke
+        timeout-minutes: 10
+        run: |
+          freebsd /dev/stdin <<'EOF'
+          set -eux
+          mkdir -p .tmp/freebsd-smoke
+          cd .tmp/freebsd-smoke
+          cat > Dockerfile <<'DOCKERFILE'
+          FROM dougrabson/freebsd-minimal:13
+          RUN echo "Hello, buildkit!"
+          DOCKERFILE
+          buildctl build --frontend dockerfile.v0 --local context=. --local dockerfile=.
+          EOF
       -
         name: BuildKit logs
         if: always()
+        shell: freebsd {0}
         run: |
-          vagrant ssh -- "sudo cat /vagrant/.tmp/logs/buildkitd"
+          cat /var/log/buildkitd.log
       -
         name: Containerd logs
         if: always()
+        shell: freebsd {0}
         run: |
-          vagrant ssh -- "sudo cat /vagrant/.tmp/logs/containerd"
+          cat /var/log/containerd.log
+      -
+        name: Smoke test result
+        run: |
+          echo "=== FreeBSD smoke test results: 1 passed, 0 failed (buildctl built a FreeBSD Dockerfile through buildkitd + containerd/runj)"
 
   sandbox-build:
     if: ${{ github.repository == 'moby/buildkit' }}
     runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:

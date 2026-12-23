@@ -198,7 +198,9 @@ disabled_plugins = ["io.containerd.grpc.v1.cri"]
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := integration.WaitSocket(address, 10*time.Second, cmd); err != nil {
+	// 30s instead of 10s: containerd intermittently takes longer than 10s to
+	// open its named pipe on loaded Windows CI runners.
+	if err := integration.WaitSocket(address, 30*time.Second, cmd); err != nil {
 		ctdStop()
 		return nil, nil, errors.Wrapf(err, "containerd did not start up: %s", integration.FormatLogs(cfg.Logs))
 	}

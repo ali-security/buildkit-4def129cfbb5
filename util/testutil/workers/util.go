@@ -115,7 +115,9 @@ func runBuildkitd(
 	}
 	deferF.Append(stop)
 
-	if err := integration.WaitSocket(address, 15*time.Second, cmd); err != nil {
+	// 30s instead of 15s: buildkitd intermittently starts slowly on loaded
+	// Windows CI runners.
+	if err := integration.WaitSocket(address, 30*time.Second, cmd); err != nil {
 		return "", "", nil, err
 	}
 
